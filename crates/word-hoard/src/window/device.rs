@@ -360,7 +360,11 @@ impl Window {
                     this.update_send_action();
                     this.refresh_on_device();
                     this.banner.set_revealed(false);
-                    this.toast(&format!("You can unplug your {name}"));
+                    // Shown at once, even over a message waiting to be read
+                    // (which comes back after).
+                    let toast = adw::Toast::new(&format!("You can unplug your {name}"));
+                    toast.set_priority(adw::ToastPriority::High);
+                    this.show_toast(toast);
                 }
                 Err(err) => {
                     this.show_connected_banner();

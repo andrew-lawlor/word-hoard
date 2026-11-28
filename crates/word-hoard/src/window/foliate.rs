@@ -159,7 +159,12 @@ impl Window {
                             plural(moves.len(), "book", "books")
                         ),
                     };
-                    this.toast(&message);
+                    // A change made on a device, worth seeing: it stays up
+                    // longer, and later messages queue behind it instead
+                    // of replacing it.
+                    let toast = adw::Toast::new(&message);
+                    toast.set_timeout(15);
+                    this.add_toast(toast);
                     this.reload();
                 }
                 Ok(Ok(_)) => {}
