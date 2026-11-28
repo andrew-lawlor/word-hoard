@@ -578,8 +578,9 @@ async fn mount_udisks_kobos(bus: &gio::DBusConnection) {
 }
 
 /// Ejects the drive mounted at `root` through UDisks2: unmounts it, then
-/// powers it off so the Kobo knows it's free. `Ok(None)` when UDisks2 can't
-/// be reached or doesn't know the mount (then GIO is tried instead).
+/// ejects the medium so the Kobo knows it's free (or powers it off).
+/// `Ok(None)` when UDisks2 can't be reached or doesn't know the mount
+/// (then GIO is tried instead).
 async fn udisks_eject(root: &std::path::Path) -> Result<Option<()>, glib::Error> {
     let Ok(bus) = gio::bus_get_future(gio::BusType::System).await else {
         return Ok(None);
@@ -602,11 +603,16 @@ async fn udisks_eject(root: &std::path::Path) -> Result<Option<()>, glib::Error>
     )
     .await?;
     if let Some(drive) = fs.drive.filter(|d| d != "/") {
-        // Not every drive can be powered off; it's unmounted either way.
-        if let Err(err) =
-            udisks_call(&bus, &drive, "org.freedesktop.UDisks2.Drive", "PowerOff").await
-        {
-            eprintln!("word-hoard: couldn’t power off the Kobo: {err}");
+        // Ejecting the medium tells the Kobo it's free: it leaves its
+        // "connected" screen and adds new books while still plugged in.
+        // Powering off only cuts the computer's side, so the Kobo waits for
+        // the cable to come out. It's unmounted either way.
+        let drive_iface = "org.freedesktop.UDisks2.Drive";
+        if let Err(err) = udisks_call(&bus, &drive, drive_iface, "Eject").await {
+            eprintln!("word-hoard: couldn’t eject the Kobo ({err}); powering it off");
+            if let Err(err) = udisks_call(&bus, &drive, drive_iface, "PowerOff").await {
+                eprintln!("word-hoard: couldn’t power off the Kobo: {err}");
+            }
         }
     }
     Ok(Some(()))
