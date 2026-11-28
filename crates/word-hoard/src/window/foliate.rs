@@ -11,6 +11,36 @@ pub(super) const FOLIATE_OFF: &str = "foliate_off";
 /// Kobo and Foliate.
 pub(super) const POSITION_SYNC_ON: &str = "position_sync_on";
 
+/// Setting: "1" turns on keeping highlights in step between the Kobo and
+/// Foliate.
+pub(super) const HIGHLIGHT_SYNC_ON: &str = "highlight_sync_on";
+
+/// A highlight sync to run on a worker thread (see
+/// [`Window::highlight_sync_job`]).
+pub(super) struct HighlightJob {
+    mount: PathBuf,
+    db: PathBuf,
+}
+
+impl HighlightJob {
+    /// Syncs with every Foliate install found.
+    pub(super) fn run(self) -> hoard_core::Result<hoard_core::store::highlights::HighlightSync> {
+        let lib = hoard_core::Library::open(&self.db)?;
+        let backups = hoard_core::local_dir().join("backups/kobo");
+        let mut all = hoard_core::store::highlights::HighlightSync::default();
+        for (dir, _) in foliate_dirs() {
+            let s = lib.sync_highlights(&self.mount, &backups, &dir, false)?;
+            all.to_kobo += s.to_kobo;
+            all.to_foliate += s.to_foliate;
+            all.edited += s.edited;
+            all.deleted += s.deleted;
+            all.books.extend(s.books);
+            all.backup = all.backup.or(s.backup);
+        }
+        Ok(all)
+    }
+}
+
 fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
 }
@@ -76,12 +106,26 @@ impl Window {
         let Some(db) = self.lib.borrow().path().map(std::path::Path::to_path_buf) else {
             return;
         };
+        // Highlights first, so the import sees both readers in step.
+        let job = self.highlight_sync_job();
+        let had_job = job.is_some();
         let this = self.clone();
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(move || {
-                hoard_core::Library::open(&db)?.import_foliate(&dir, kind)
+                let highlights = job.map(HighlightJob::run);
+                let import = hoard_core::Library::open(&db)
+                    .and_then(|mut lib| lib.import_foliate(&dir, kind));
+                (highlights, import)
             })
             .await;
+            let (highlights, result) = match result {
+                Ok((h, r)) => (h, Ok(r)),
+                Err(e) => (None, Err(e)),
+            };
+            if had_job {
+                this.highlights_syncing.set(false);
+            }
+            this.highlights_synced(highlights);
             match result {
                 Ok(Ok(stats)) if !stats.is_empty() => {
                     this.rebuild_sidebar();
@@ -106,6 +150,46 @@ impl Window {
         });
     }
 
+    /// The highlight sync to run now, if it's on, Foliate is on, the Kobo is
+    /// connected, and nothing is being sent or synced already. The caller
+    /// runs it on a worker thread, then clears `highlights_syncing`.
+    pub(super) fn highlight_sync_job(&self) -> Option<HighlightJob> {
+        if !self.flag(HIGHLIGHT_SYNC_ON)
+            || self.flag(FOLIATE_OFF)
+            || self.sending.get()
+            || self.importing.get()
+            || self.highlights_syncing.get()
+        {
+            return None;
+        }
+        let mount = self.kobo.borrow().as_ref()?.root.clone();
+        let db = self.lib.borrow().path()?.to_path_buf();
+        self.highlights_syncing.set(true);
+        Some(HighlightJob { mount, db })
+    }
+
+    /// Says what a highlight sync did; whether it changed anything.
+    pub(super) fn highlights_synced(
+        self: &Rc<Self>,
+        result: Option<hoard_core::Result<hoard_core::store::highlights::HighlightSync>>,
+    ) -> bool {
+        match result {
+            Some(Ok(s)) if !s.is_empty() => {
+                // Worth seeing, like a position sync: it stays up longer.
+                let toast = adw::Toast::new(&highlight_message(&s, self.kobo_name()));
+                toast.set_timeout(15);
+                self.add_toast(toast);
+                self.reload();
+                true
+            }
+            Some(Err(hoard_core::Error::UntestedKoboDb(_))) | Some(Ok(_)) | None => false,
+            Some(Err(err)) => {
+                self.error("Couldn’t Sync Highlights", err);
+                false
+            }
+        }
+    }
+
     /// Brings the reading position into step between the connected Kobo and
     /// Foliate, in the background, if turned on in Preferences. The Kobo's
     /// database is backed up first, and only when a position goes to it.
@@ -114,6 +198,7 @@ impl Window {
             || self.flag(FOLIATE_OFF)
             || self.sending.get()
             || self.importing.get()
+            || self.highlights_syncing.get()
         {
             return self.report_nothing_new();
         }
@@ -176,5 +261,43 @@ impl Window {
             }
             this.report_nothing_new();
         });
+    }
+}
+
+/// What a highlight sync did, for its message.
+fn highlight_message(s: &hoard_core::store::highlights::HighlightSync, kobo: &str) -> String {
+    let n = |count: usize| plural(count, "highlight", "highlights");
+    let mut parts = Vec::new();
+    if s.to_kobo > 0 {
+        parts.push(format!("{} copied to your {kobo}", n(s.to_kobo)));
+    }
+    if s.to_foliate > 0 {
+        parts.push(format!("{} copied to Foliate", n(s.to_foliate)));
+    }
+    if s.edited > 0 {
+        parts.push(format!("{} updated", n(s.edited)));
+    }
+    if s.deleted > 0 {
+        parts.push(format!("{} deleted", n(s.deleted)));
+    }
+    parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_what_a_highlight_sync_did() {
+        let s = hoard_core::store::highlights::HighlightSync {
+            to_kobo: 2,
+            to_foliate: 1,
+            deleted: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            highlight_message(&s, "Kobo"),
+            "2 highlights copied to your Kobo · 1 highlight copied to Foliate · 1 highlight deleted"
+        );
     }
 }

@@ -86,7 +86,7 @@ pub(crate) fn copy_kobo_db(mount: &Path) -> Result<(tempfile::TempDir, PathBuf)>
     Ok((work, copy))
 }
 
-fn kobo_time(s: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn kobo_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|t| t.with_timezone(&Utc))
@@ -97,7 +97,112 @@ fn kobo_time(s: &str) -> Option<DateTime<Utc>> {
         })
 }
 
+/// A book both on the Kobo and in Foliate, with the text of each copy: the
+/// Kobo's KEPUB and the library's EPUB that Foliate opened.
+pub(crate) struct SharedBook {
+    pub book_id: i64,
+    pub title: String,
+    /// The book's `content.ContentID` on the Kobo.
+    pub content_id: String,
+    /// Where the Kobo has it open (`ChapterIDBookmarked`).
+    pub location: Option<String>,
+    /// When the Kobo last opened it (`DateLastRead`).
+    pub last_read: Option<String>,
+    pub kepub: BookText,
+    pub epub: BookText,
+    pub foliate: crate::foliate::FoliateBook,
+}
+
 impl Library {
+    /// The books on the Kobo mounted at `mount` (its database copied to
+    /// `kobo_db`) that are also in Foliate's data folder `foliate_dir`, with
+    /// the same text in both, so places carry over; and the titles of those
+    /// whose text differs.
+    pub(crate) fn shared_books(
+        &self,
+        mount: &Path,
+        kobo_db: &Path,
+        foliate_dir: &Path,
+    ) -> Result<(Vec<SharedBook>, Vec<String>)> {
+        let device = DeviceInfo::identify(mount)?;
+        let mut foliate: std::collections::HashMap<String, crate::foliate::FoliateBook> =
+            crate::foliate::read_dir(foliate_dir)
+                .into_iter()
+                .map(|b| (plain_uid(&b.identifier), b))
+                .collect();
+        let (mut shared, mut different) = (Vec::new(), Vec::new());
+        if foliate.is_empty() {
+            return Ok((shared, different));
+        }
+        let kobo_rows: Vec<(String, Option<String>, Option<String>)> = {
+            let conn = rusqlite::Connection::open(kobo_db)?;
+            let mut stmt = conn.prepare(
+                "SELECT ContentID, ChapterIDBookmarked, DateLastRead FROM content
+                 WHERE ContentType = 6 AND ContentID LIKE 'file:///mnt/onboard/%'",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let books_root = self.books_root()?;
+        for (content_id, location, last_read) in kobo_rows {
+            let Some(book_id): Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT s.book_id FROM book_source s JOIN device d ON d.id = s.device_id
+                     WHERE d.serial = ?1 AND s.volume_id = ?2",
+                    params![device.serial, content_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+            else {
+                continue;
+            };
+            // The library's EPUB that Foliate has, by identifier.
+            let files: Vec<(String, Option<String>)> = self
+                .conn
+                .prepare(
+                    "SELECT path, epub_uid FROM book_file WHERE book_id = ?1 AND format = 'epub'",
+                )?
+                .query_map([book_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let Some((epub_path, uid)) = files.iter().find_map(|(path, uid)| {
+                let uid = plain_uid(uid.as_deref()?);
+                foliate
+                    .contains_key(&uid)
+                    .then(|| (books_root.join(path), uid))
+            }) else {
+                continue;
+            };
+            let Some(rel) = content_id.strip_prefix("file:///mnt/onboard/") else {
+                continue;
+            };
+            let (Ok(kepub), Ok(epub)) =
+                (BookText::open(&mount.join(rel)), BookText::open(&epub_path))
+            else {
+                continue;
+            };
+            let title = self.book(book_id)?.map(|b| b.title).unwrap_or_default();
+            if !kepub.same_text(&epub) {
+                different.push(title);
+                continue;
+            }
+            let Some(fol) = foliate.remove(&uid) else {
+                continue;
+            };
+            shared.push(SharedBook {
+                book_id,
+                title,
+                content_id,
+                location,
+                last_read,
+                kepub,
+                epub,
+                foliate: fol,
+            });
+        }
+        Ok((shared, different))
+    }
+
     fn synced(&self, book_id: i64) -> Result<Synced> {
         Ok(self
             .conn
@@ -148,74 +253,25 @@ impl Library {
         foliate_dir: &Path,
         dry_run: bool,
     ) -> Result<PositionSync> {
-        let device = DeviceInfo::identify(mount)?;
         let mut out = PositionSync::default();
-
-        // Foliate's books, by EPUB identifier.
-        let foliate: std::collections::HashMap<String, crate::foliate::FoliateBook> =
-            crate::foliate::read_dir(foliate_dir)
-                .into_iter()
-                .map(|b| (plain_uid(&b.identifier), b))
-                .collect();
-        if foliate.is_empty() {
-            return Ok(out);
-        }
-
-        // The Kobo's sideloaded books in the library, with where each is open.
         let (_work, copy) = copy_kobo_db(mount)?;
-        let kobo_rows: Vec<(String, Option<String>, Option<String>)> = {
-            let conn = rusqlite::Connection::open(&copy)?;
-            let mut stmt = conn.prepare(
-                "SELECT ContentID, ChapterIDBookmarked, DateLastRead FROM content
-                 WHERE ContentType = 6 AND ContentID LIKE 'file:///mnt/onboard/%'",
-            )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        let books_root = self.books_root()?;
+        let (shared, different_text) = self.shared_books(mount, &copy, foliate_dir)?;
+        out.different_text = different_text;
 
         let mut to_kobo: Vec<(KoboPosition, i64, Synced)> = Vec::new();
         let mut to_foliate: Vec<(PathBuf, String, f64, i64, Synced)> = Vec::new();
-        for (content_id, location, last_read) in kobo_rows {
-            let Some(book_id): Option<i64> = self
-                .conn
-                .query_row(
-                    "SELECT s.book_id FROM book_source s JOIN device d ON d.id = s.device_id
-                     WHERE d.serial = ?1 AND s.volume_id = ?2",
-                    params![device.serial, content_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-            else {
-                continue;
-            };
-            // The library's EPUB that Foliate has, by identifier.
-            let files: Vec<(String, Option<String>)> = self
-                .conn
-                .prepare(
-                    "SELECT path, epub_uid FROM book_file WHERE book_id = ?1 AND format = 'epub'",
-                )?
-                .query_map([book_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            let Some((epub_path, fol)) = files.iter().find_map(|(path, uid)| {
-                let uid = plain_uid(uid.as_deref()?);
-                foliate.get(&uid).map(|f| (books_root.join(path), f))
-            }) else {
-                continue;
-            };
-            let Some(rel) = content_id.strip_prefix("file:///mnt/onboard/") else {
-                continue;
-            };
-            let (Ok(kepub), Ok(epub)) =
-                (BookText::open(&mount.join(rel)), BookText::open(&epub_path))
-            else {
-                continue;
-            };
-            let title = self.book(book_id)?.map(|b| b.title).unwrap_or_default();
-            if !kepub.same_text(&epub) {
-                out.different_text.push(title);
-                continue;
-            }
+        for SharedBook {
+            book_id,
+            title,
+            content_id,
+            location,
+            last_read,
+            kepub,
+            epub,
+            foliate: fol,
+        } in shared
+        {
+            let fol = &fol;
             let last = self.synced(book_id)?;
             let kobo_now = location
                 .as_deref()
@@ -363,7 +419,7 @@ fn to_foliate_noop(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::books::AddMode;
 
@@ -376,16 +432,16 @@ mod tests {
         )
     }
 
-    struct World {
-        _dir: tempfile::TempDir,
-        lib: Library,
-        kobo: PathBuf,
-        backups: PathBuf,
-        foliate: PathBuf,
-        content_id: String,
+    pub(crate) struct World {
+        pub _dir: tempfile::TempDir,
+        pub lib: Library,
+        pub kobo: PathBuf,
+        pub backups: PathBuf,
+        pub foliate: PathBuf,
+        pub content_id: String,
     }
 
-    fn world() -> World {
+    pub(crate) fn world() -> World {
         let dir = tempfile::tempdir().unwrap();
         let kobo = dir.path().join("KOBOeReader");
         std::fs::create_dir_all(kobo.join(".kobo")).unwrap();
@@ -429,7 +485,7 @@ mod tests {
     }
 
     impl World {
-        fn foliate_at(&self, cfi: &str) {
+        pub(crate) fn foliate_at(&self, cfi: &str) {
             std::fs::write(
                 self.foliate.join("t.json"),
                 format!(

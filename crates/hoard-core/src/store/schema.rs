@@ -416,4 +416,22 @@ pub const MIGRATIONS: &[&str] = &[
         synced_at      TEXT NOT NULL
     );
     "#,
+    // 16: highlights synced between the Kobo and Foliate: the Kobo's
+    // BookmarkID and Foliate's (Word Hoard's ID for it, and its CFI) for one
+    // highlight, its note and colour as last synced, and whether the copy has
+    // since been seen in the reader it was written to (only then does
+    // deleting one delete the other).
+    r#"
+    CREATE TABLE highlight_link (
+        kobo_id     TEXT NOT NULL UNIQUE,
+        foliate_id  TEXT NOT NULL UNIQUE,
+        book_id     INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+        foliate_cfi TEXT NOT NULL,
+        note        TEXT,
+        color       TEXT NOT NULL,
+        confirmed   INTEGER NOT NULL DEFAULT 0,
+        synced_at   TEXT NOT NULL
+    );
+    CREATE INDEX highlight_link_book ON highlight_link(book_id);
+    "#,
 ];

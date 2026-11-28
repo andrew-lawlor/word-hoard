@@ -3,16 +3,18 @@
 //! [`super::ensure_not_on_kobo`], which refuses any path on a device.
 //!
 //! A [`DeviceWriter`] exists only while a change the user approved (sending
-//! books, or keeping sideloaded books' details in step) is being applied.
-//! Opening one backs up the Kobo's database first. It can copy a book file
-//! into the Kobo's storage (replacing a book file only when asked), clear the
-//! covers the Kobo saved for that book, write sideloaded books' details
-//! (title, authors, series, description, publisher) into the database's
-//! `content` table, and remove sideloaded books the user chose (their files
-//! and their records, keeping highlights), on a verified database version;
-//! nothing else: no other database writes (the Kobo indexes new books itself
-//! when it's ejected), no other deletes, nothing else under `.kobo` or other
-//! hidden folders.
+//! books, keeping sideloaded books' details in step, or syncing the reading
+//! position and highlights with Foliate) is being applied. Opening one backs
+//! up the Kobo's database first. It can copy a book file into the Kobo's
+//! storage (replacing a book file only when asked), clear the covers the
+//! Kobo saved for that book, write sideloaded books' details (title,
+//! authors, series, description, publisher) and where they're open into the
+//! database's `content` table, add, edit and delete highlights and notes in
+//! sideloaded books (`Bookmark` rows), and remove sideloaded books the user
+//! chose (their files and their records, keeping highlights), on a verified
+//! database version; nothing else: no other database writes (the Kobo
+//! indexes new books itself when it's ejected), no other deletes, nothing
+//! else under `.kobo` or other hidden folders.
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -31,6 +33,75 @@ pub struct KoboPosition {
     pub location: String,
     pub percent_read: i64,
     pub read_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A highlight to add to a sideloaded book on the Kobo.
+#[derive(Debug, Clone)]
+pub struct KoboHighlight {
+    pub bookmark_id: String,
+    /// The book's `ContentID` (`file:///mnt/onboard/…`).
+    pub volume_id: String,
+    /// The chapter's zip path in the book (`OEBPS/ch1.xhtml`).
+    pub chapter: String,
+    /// The `koboSpan` IDs (`kobo.2.7`) and UTF-16 offsets into them.
+    pub start_span: String,
+    pub start_offset: usize,
+    pub end_span: String,
+    pub end_offset: usize,
+    pub text: String,
+    pub note: Option<String>,
+    /// `Bookmark.Color` (see [`crate::color::kobo_color`]).
+    pub color: i64,
+    /// How far into the chapter it starts, 0.0–1.0.
+    pub chapter_progress: f64,
+    pub created: chrono::DateTime<Utc>,
+    pub modified: chrono::DateTime<Utc>,
+}
+
+/// A change to the Kobo's highlights (see [`DeviceWriter::change_highlights`]).
+#[derive(Debug, Clone)]
+pub enum HighlightChange {
+    Add(KoboHighlight),
+    /// A new note (`None`: just a highlight) and colour.
+    Edit {
+        bookmark_id: String,
+        note: Option<String>,
+        color: i64,
+        modified: chrono::DateTime<Utc>,
+    },
+    Delete(String),
+}
+
+impl HighlightChange {
+    pub fn bookmark_id(&self) -> &str {
+        match self {
+            Self::Add(h) => &h.bookmark_id,
+            Self::Edit { bookmark_id, .. } | Self::Delete(bookmark_id) => bookmark_id,
+        }
+    }
+}
+
+/// The `ContentID` the Kobo gave the chapter at zip path `chapter` of the
+/// book `volume_id` (`<book>!<folder>!<file>`), if it has recorded it.
+fn chapter_content_id(
+    conn: &rusqlite::Connection,
+    volume_id: &str,
+    chapter: &str,
+) -> Result<Option<String>> {
+    let book = volume_id.strip_prefix("file://").unwrap_or(volume_id);
+    let mut stmt =
+        conn.prepare("SELECT ContentID FROM content WHERE ContentType = 9 AND BookID = ?1")?;
+    let ids = stmt
+        .query_map([volume_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let chapter = chapter.trim_start_matches('/');
+    Ok(ids.into_iter().find(|id| {
+        let rest = id
+            .strip_prefix(volume_id)
+            .or_else(|| id.strip_prefix(book))
+            .and_then(|r| r.strip_prefix('!'));
+        rest.is_some_and(|r| r.replace('!', "/").trim_start_matches('/') == chapter)
+    }))
 }
 
 pub struct DeviceWriter {
@@ -179,6 +250,110 @@ impl DeviceWriter {
                     p.read_at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
                 ],
             )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Adds, edits and deletes highlights in sideloaded books (rows of the
+    /// `Bookmark` table, highlights and notes only), in one transaction,
+    /// after the backup this writer made when it opened; verified database
+    /// versions only. A new highlight goes into the chapter the Kobo
+    /// recorded for its file; one whose chapter it hasn't recorded is
+    /// skipped. Returns the IDs of the highlights it changed.
+    pub fn change_highlights(&self, changes: &[HighlightChange]) -> Result<Vec<String>> {
+        let mut conn =
+            rusqlite::Connection::open(self.mount.join(super::device::DB_RELATIVE_PATH))?;
+        let version = super::details::db_version(&conn)?.unwrap_or(0);
+        if !super::model::is_tested_db_version(version) {
+            return Err(Error::UntestedKoboDb(version));
+        }
+        let has_color = conn
+            .prepare("SELECT 1 FROM pragma_table_info('Bookmark') WHERE name = 'Color'")?
+            .exists([])?;
+        let tx = conn.transaction()?;
+        let mut changed = Vec::new();
+        let kobo_date = |t: &chrono::DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let sideloaded = "file:///mnt/onboard/%";
+        for change in changes {
+            let n = match change {
+                HighlightChange::Add(h) => {
+                    if !h.volume_id.starts_with("file:///mnt/onboard/") {
+                        continue;
+                    }
+                    let Some(chapter_id) = chapter_content_id(&tx, &h.volume_id, &h.chapter)?
+                    else {
+                        continue;
+                    };
+                    let span = |id: &str| format!("span#{}", id.replace('.', "\\."));
+                    tx.execute(
+                        "INSERT INTO Bookmark (BookmarkID, VolumeID, ContentID, StartContainerPath,
+                            StartContainerChildIndex, StartOffset, EndContainerPath,
+                            EndContainerChildIndex, EndOffset, Text, Annotation, DateCreated,
+                            ChapterProgress, Hidden, Version, DateModified, Creator, UUID, UserID,
+                            SyncTime, Published, ContextString, Type)
+                         VALUES (?1, ?2, ?3, ?4, -99, ?5, ?6, -99, ?7, ?8, ?9, ?10, ?11, 'false', '',
+                            ?12, '', '', '', '', 'false', '', ?13)",
+                        rusqlite::params![
+                            h.bookmark_id,
+                            h.volume_id,
+                            chapter_id,
+                            span(&h.start_span),
+                            h.start_offset as i64,
+                            span(&h.end_span),
+                            h.end_offset as i64,
+                            h.text,
+                            h.note.clone().unwrap_or_default(),
+                            h.created.format("%Y-%m-%dT%H:%M:%S%.3f").to_string(),
+                            h.chapter_progress,
+                            kobo_date(&h.modified),
+                            if h.note.is_some() { "note" } else { "highlight" },
+                        ],
+                    )?;
+                    if has_color {
+                        tx.execute(
+                            "UPDATE Bookmark SET Color = ?2 WHERE BookmarkID = ?1",
+                            rusqlite::params![h.bookmark_id, h.color],
+                        )?;
+                    }
+                    1
+                }
+                HighlightChange::Edit {
+                    bookmark_id,
+                    note,
+                    color,
+                    modified,
+                } => {
+                    let n = tx.execute(
+                        "UPDATE Bookmark SET Annotation = ?2, DateModified = ?3,
+                            Type = CASE WHEN ?4 THEN 'note' ELSE 'highlight' END
+                         WHERE BookmarkID = ?1 AND Type IN ('highlight', 'note')
+                           AND VolumeID LIKE ?5",
+                        rusqlite::params![
+                            bookmark_id,
+                            note.clone().unwrap_or_default(),
+                            kobo_date(modified),
+                            note.is_some(),
+                            sideloaded
+                        ],
+                    )?;
+                    if has_color && n > 0 {
+                        tx.execute(
+                            "UPDATE Bookmark SET Color = ?2 WHERE BookmarkID = ?1",
+                            rusqlite::params![bookmark_id, color],
+                        )?;
+                    }
+                    n
+                }
+                HighlightChange::Delete(bookmark_id) => tx.execute(
+                    "DELETE FROM Bookmark WHERE BookmarkID = ?1 AND Type IN ('highlight', 'note')
+                       AND VolumeID LIKE ?2",
+                    rusqlite::params![bookmark_id, sideloaded],
+                )?,
+            };
+            if n > 0 {
+                changed.push(change.bookmark_id().to_owned());
+            }
         }
         tx.commit()?;
         Ok(changed)

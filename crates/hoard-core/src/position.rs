@@ -396,6 +396,89 @@ impl BookText {
             (Some(whole), None) => whole.to_owned(),
             _ => return None,
         };
+        self.spot_at_cfi_path(&path)
+    }
+
+    /// The start and end of a range CFI (`parent,start,end`, as Foliate
+    /// saves highlights). A plain CFI is an empty range.
+    pub fn range_from_cfi(&self, cfi: &str) -> Option<(Spot, Spot)> {
+        let inner = cfi.trim().strip_prefix("epubcfi(")?.strip_suffix(')')?;
+        let parts: Vec<&str> = inner.split(',').collect();
+        match parts.as_slice() {
+            [parent, start, end] => {
+                let a = self.spot_at_cfi_path(&format!("{parent}{start}"))?;
+                let b = self.spot_at_cfi_path(&format!("{parent}{end}"))?;
+                Some((a.min(b), a.max(b)))
+            }
+            [whole] => self.spot_at_cfi_path(whole).map(|s| (s, s)),
+            _ => None,
+        }
+    }
+
+    /// A range CFI from `start` to `end` (in one chapter), with the steps
+    /// they share as its parent, as Foliate writes them.
+    pub fn range_to_cfi(&self, start: Spot, end: Spot) -> Option<String> {
+        if start.spine != end.spine || end < start {
+            return None;
+        }
+        let (a_path, a_local) = self.cfi_point(start, false)?;
+        let (b_path, b_local) = self.cfi_point(end, true)?;
+        // Shared element steps; each side keeps at least its text step.
+        let shared = a_path
+            .iter()
+            .zip(&b_path)
+            .take(a_path.len().min(b_path.len()).saturating_sub(1))
+            .take_while(|(x, y)| x == y)
+            .count();
+        let steps = |p: &[usize]| -> String { p.iter().map(|i| format!("/{i}")).collect() };
+        Some(format!(
+            "epubcfi(/6/{}!{},{}:{a_local},{}:{b_local})",
+            (start.spine + 1) * 2,
+            steps(&a_path[..shared]),
+            steps(&a_path[shared..]),
+            steps(&b_path[shared..]),
+        ))
+    }
+
+    /// The text from `start` to `end` (in one chapter), spaces squeezed.
+    pub fn text_between(&self, start: Spot, end: Spot) -> String {
+        let Some(chapter) = self.chapter(start.spine) else {
+            return String::new();
+        };
+        if end.spine != start.spine {
+            return String::new();
+        }
+        let mut out = String::new();
+        each_text(&chapter.root, &mut Vec::new(), &mut |_, text, at| {
+            let len = utf16_len(text);
+            if at >= end.offset {
+                return true;
+            }
+            if at + len > start.offset {
+                let from = byte_at_utf16(text, start.offset.saturating_sub(at));
+                let to = byte_at_utf16(text, end.offset - at);
+                out.push_str(&text[from..to.max(from)]);
+            }
+            false
+        });
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// How far into its chapter `spot` is, 0.0–1.0 (the Kobo's
+    /// `ChapterProgress`).
+    pub fn chapter_fraction(&self, spot: Spot) -> f64 {
+        match self.chapter(spot.spine) {
+            Some(c) if c.len > 0 => (spot.offset as f64 / c.len as f64).clamp(0.0, 1.0),
+            _ => 0.0,
+        }
+    }
+
+    /// The zip path of the chapter at `spine`.
+    pub fn chapter_path(&self, spine: usize) -> Option<&str> {
+        self.chapter(spine).map(|c| c.path.as_str())
+    }
+
+    fn spot_at_cfi_path(&self, path: &str) -> Option<Spot> {
         let (package, content) = path.split_once('!')?;
         let steps = |s: &str| -> Option<Vec<(usize, Option<usize>)>> {
             s.split('/')
@@ -448,6 +531,18 @@ impl BookText {
 
     /// An EPUB CFI for `spot`, pointing into the text node it's in.
     pub fn to_cfi(&self, spot: Spot) -> Option<String> {
+        let (path, local) = self.cfi_point(spot, false)?;
+        let steps: String = path.iter().map(|i| format!("/{i}")).collect();
+        Some(format!(
+            "epubcfi(/6/{}!{steps}:{local})",
+            (spot.spine + 1) * 2
+        ))
+    }
+
+    /// The text node `spot` is in (its CFI steps) and the offset in it. A
+    /// spot where one text node ends and the next begins goes to the next,
+    /// unless `at_end` (the end of a range stays with the words before it).
+    fn cfi_point(&self, spot: Spot, at_end: bool) -> Option<(Vec<usize>, usize)> {
         let chapter = self.chapter(spot.spine)?;
         let mut found = None;
         let mut last = None;
@@ -458,7 +553,12 @@ impl BookText {
                 return false;
             }
             let len = utf16_len(text);
-            if start + len <= spot.offset {
+            let past = if at_end {
+                start + len < spot.offset
+            } else {
+                start + len <= spot.offset
+            };
+            if past {
                 last = Some((path.to_vec(), len));
                 return false;
             }
@@ -466,12 +566,7 @@ impl BookText {
             true
         });
         // Past the last words: the end of them.
-        let (path, local) = found.or(last)?;
-        let steps: String = path.iter().map(|i| format!("/{i}")).collect();
-        Some(format!(
-            "epubcfi(/6/{}!{steps}:{local})",
-            (spot.spine + 1) * 2
-        ))
+        found.or(last)
     }
 
     /// The spot a Kobo position (`chapter.xhtml#kobo.P.S`, as in
@@ -498,6 +593,43 @@ impl BookText {
             .find(|(_, start)| *start <= spot.offset)
             .or_else(|| spans.first())?;
         Some(format!("{}#{id}", chapter.path))
+    }
+
+    /// The spot of a point in a Kobo highlight: the span (`kobo.P.S`, as in
+    /// `Bookmark.StartContainerPath` without its `span#` and escapes) and the
+    /// UTF-16 offset into it, in the chapter at zip path `chapter` (or
+    /// ending with it).
+    pub fn from_kobo_point(&self, chapter: &str, span: &str, offset: usize) -> Option<Spot> {
+        let spine = self.chapters.iter().position(|c| {
+            c.as_ref()
+                .is_some_and(|c| c.path == chapter || c.path.ends_with(&format!("/{chapter}")))
+        })?;
+        let start = find_id(&self.chapter(spine)?.root, span).and_then(first_offset)?;
+        Some(Spot {
+            spine,
+            offset: start + offset,
+        })
+    }
+
+    /// The Kobo span `spot` is in and the offset into it. The end of a
+    /// highlight (`at_end`) at a span's end stays in that span, as the
+    /// Kobo writes it.
+    pub fn to_kobo_point(&self, spot: Spot, at_end: bool) -> Option<(String, usize)> {
+        let chapter = self.chapter(spot.spine)?;
+        let mut spans = Vec::new();
+        kobo_spans(&chapter.root, &mut spans);
+        let &(id, start) = spans
+            .iter()
+            .rev()
+            .find(|(_, start)| {
+                if at_end && spot.offset > 0 {
+                    *start < spot.offset
+                } else {
+                    *start <= spot.offset
+                }
+            })
+            .or_else(|| spans.first())?;
+        Some((id.to_owned(), spot.offset.saturating_sub(start)))
     }
 }
 

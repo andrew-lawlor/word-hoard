@@ -321,6 +321,21 @@ impl Importer<'_> {
                 |r| r.get(0),
             )
             .optional()?;
+        // A copy Word Hoard made in the other reader (see
+        // `store::highlights`): the same annotation as the original.
+        let by_id = match by_id {
+            Some(id) => Some(id),
+            None => self
+                .tx
+                .query_row(
+                    "SELECT s.annotation_id FROM highlight_link l JOIN annotation_source s
+                       ON s.bookmark_id = CASE WHEN l.kobo_id = ?1 THEN l.foliate_id ELSE l.kobo_id END
+                     WHERE l.kobo_id = ?1 OR l.foliate_id = ?1",
+                    [&bm.bookmark_id],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
         let existing = match (by_id, &fingerprint) {
             (Some(id), _) => Some(id),
             (None, Some(fp)) => {
@@ -406,6 +421,17 @@ impl Importer<'_> {
         bm: &KoboBookmark,
         fingerprint: Option<&str>,
     ) -> Result<()> {
+        // Foliate's copy of a highlight first seen elsewhere (the Kobo) keeps
+        // that reader's place and colour: only its text and note count, so
+        // the two copies don't overwrite each other's on every import.
+        let kept;
+        let (bm, fingerprint) = match self.keep_place(id, bm)? {
+            Some(k) => {
+                kept = k;
+                (&kept, None)
+            }
+            None => (bm, fingerprint),
+        };
         // Device fields, the user's text and note, when removed, when modified.
         type Row = (
             DeviceFields,
@@ -429,11 +455,24 @@ impl Importer<'_> {
                 ))
             },
         )?;
+        // The Kobo's copy of a Foliate highlight in a colour the Kobo can't
+        // show reads as yellow; the colour chosen in Foliate stays.
+        let kobo_four = ["yellow", "pink", "blue", "green"];
+        let linked: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM highlight_link WHERE kobo_id = ?1)",
+            [&bm.bookmark_id],
+            |r| r.get(0),
+        )?;
+        let color = if linked && bm.color == "yellow" && !kobo_four.contains(&old.color.as_str()) {
+            old.color.clone()
+        } else {
+            bm.color.clone()
+        };
         let new = DeviceFields {
             kind: kind.to_owned(),
             text: bm.text.clone(),
             note: bm.note.clone(),
-            color: bm.color.clone(),
+            color,
         };
 
         if removed.is_some() {
@@ -498,6 +537,36 @@ impl Importer<'_> {
             ],
         )?;
         Ok(())
+    }
+
+    /// `bm` with annotation `id`'s place and colour, when `bm` is from
+    /// Foliate and the annotation's place is from another reader.
+    fn keep_place(&self, id: i64, bm: &KoboBookmark) -> Result<Option<KoboBookmark>> {
+        use crate::foliate::ID_PREFIX;
+        if !bm.content_id.starts_with(ID_PREFIX) {
+            return Ok(None);
+        }
+        let mut kept = bm.clone();
+        let other = self.tx.query_row(
+            "SELECT content_id, spine_index, start_path, start_offset, end_path, end_offset,
+                    chapter_progress, chapter_title, color
+             FROM annotation WHERE id = ?1",
+            [id],
+            |r| {
+                let content_id: String = r.get(0)?;
+                kept.content_id = content_id.clone();
+                kept.spine_index = r.get(1)?;
+                kept.start.container_path = r.get(2)?;
+                kept.start.offset = r.get(3)?;
+                kept.end.container_path = r.get(4)?;
+                kept.end.offset = r.get(5)?;
+                kept.chapter_progress = r.get(6)?;
+                kept.chapter_title = r.get(7)?;
+                kept.color = r.get(8)?;
+                Ok(!content_id.starts_with(ID_PREFIX))
+            },
+        )?;
+        Ok(other.then_some(kept))
     }
 
     /// Flags annotations previously seen on this device that are gone now,

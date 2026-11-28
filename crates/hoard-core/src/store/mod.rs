@@ -2,6 +2,7 @@
 //! Nothing here ever touches the device.
 
 pub mod books;
+pub mod highlights;
 pub mod location;
 mod markup;
 mod pen;

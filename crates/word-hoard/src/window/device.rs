@@ -26,11 +26,18 @@ impl Window {
     /// background: reads a copy of the database and copies covers and
     /// markup images, then merges everything into the library.
     pub(super) fn import_from(self: &Rc<Self>, path: PathBuf) {
-        if self.importing.replace(true) {
+        if self.importing.get() {
             return;
         }
-        let this = self.clone();
         let is_connected = self.kobo.borrow().as_ref().is_some_and(|k| k.root == path);
+        // Highlights first, so the import sees the Kobo and Foliate in step.
+        let job = if is_connected {
+            self.highlight_sync_job()
+        } else {
+            None
+        };
+        self.importing.set(true);
+        let this = self.clone();
         let path_for_details = path.clone();
         if is_connected {
             self.set_banner(&format!("Importing from your {}…", self.kobo_name()), None);
@@ -38,36 +45,24 @@ impl Window {
             self.show_toast(adw::Toast::builder().title("Importing…").timeout(0).build());
         }
         let assets_dir = self.lib.borrow().assets_dir();
+        let had_job = job.is_some();
         glib::spawn_future_local(async move {
-            let read = gio::spawn_blocking(move || -> hoard_core::Result<_> {
-                let device = DeviceInfo::identify(&path)?;
-                let mut snapshot = KoboDb::open_copy(&find_kobo_db(&path)?)?.snapshot()?;
-                if path.is_dir() {
-                    hoard_core::kobo::notebook::add_notebook_pages(&path, &mut snapshot);
-                    hoard_core::koreader::add_koreader(&path, &mut snapshot);
-                    for (file, why) in &snapshot.koreader_unread {
-                        eprintln!("word-hoard: couldn’t read KOReader’s {file}: {why}");
-                    }
-                }
-                // Asset copying is best-effort; a failure never blocks the import.
-                let assets = match (&assets_dir, path.is_dir()) {
-                    (Some(dir), true) => {
-                        copy_assets(&path, &snapshot, dir).map_err(|e| e.to_string())
-                    }
-                    _ => Ok(CopiedAssets::default()),
-                };
-                // Context sentences come from the books themselves.
-                let (contexts, markup_words) = if path.is_dir() {
-                    (
-                        find_word_contexts(&path, &snapshot, 5),
-                        markup_contexts(&path, &snapshot),
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                Ok((device, snapshot, assets, contexts, markup_words))
+            let read = gio::spawn_blocking(move || {
+                let highlights = job.map(super::foliate::HighlightJob::run);
+                (
+                    highlights,
+                    read_kobo_for_import(&path, assets_dir.as_deref()),
+                )
             })
             .await;
+            let (highlights, read) = match read {
+                Ok((h, r)) => (h, Ok(r)),
+                Err(e) => (None, Err(e)),
+            };
+            if had_job {
+                this.highlights_syncing.set(false);
+            }
+            let highlight_news = this.highlights_synced(highlights);
             this.importing.set(false);
             if let Some(toast) = this.last_toast.borrow().as_ref() {
                 toast.dismiss();
@@ -100,6 +95,8 @@ impl Window {
                     this.refresh_on_device();
                     match import_summary(&stats) {
                         // Wait for the position sync: it may have news.
+                        // Copied highlights were the news.
+                        None if highlight_news => {}
                         None if is_connected => this.nothing_new_pending.set(true),
                         summary => this.import_toast(summary),
                     }
@@ -434,6 +431,47 @@ fn compatibility_report_url(device: &DeviceInfo, db_version: i64) -> String {
 const ISSUES_URL: &str = "https://github.com/andrew-lawlor/word-hoard/issues";
 
 const NOTHING_NEW: &str = "Nothing new on your Kobo";
+
+/// What an import reads from a Kobo (or a folder or database file): the
+/// device, its database, the covers and markup images copied (best-effort),
+/// and context sentences from the books.
+type KoboRead = (
+    DeviceInfo,
+    hoard_core::kobo::model::KoboSnapshot,
+    Result<CopiedAssets, String>,
+    Vec<hoard_core::kobo::epub::WordContexts>,
+    Vec<(String, Vec<String>)>,
+);
+
+fn read_kobo_for_import(
+    path: &std::path::Path,
+    assets_dir: Option<&std::path::Path>,
+) -> hoard_core::Result<KoboRead> {
+    let device = DeviceInfo::identify(path)?;
+    let mut snapshot = KoboDb::open_copy(&find_kobo_db(path)?)?.snapshot()?;
+    if path.is_dir() {
+        hoard_core::kobo::notebook::add_notebook_pages(path, &mut snapshot);
+        hoard_core::koreader::add_koreader(path, &mut snapshot);
+        for (file, why) in &snapshot.koreader_unread {
+            eprintln!("word-hoard: couldn’t read KOReader’s {file}: {why}");
+        }
+    }
+    // Asset copying is best-effort; a failure never blocks the import.
+    let assets = match (assets_dir, path.is_dir()) {
+        (Some(dir), true) => copy_assets(path, &snapshot, dir).map_err(|e| e.to_string()),
+        _ => Ok(CopiedAssets::default()),
+    };
+    // Context sentences come from the books themselves.
+    let (contexts, markup_words) = if path.is_dir() {
+        (
+            find_word_contexts(path, &snapshot, 5),
+            markup_contexts(path, &snapshot),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    Ok((device, snapshot, assets, contexts, markup_words))
+}
 
 /// The import toast's text, and which view its button opens (if any);
 /// `None` when nothing is new.

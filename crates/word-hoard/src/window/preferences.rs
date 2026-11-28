@@ -121,6 +121,25 @@ impl Window {
             .sync_create()
             .build();
         group.add(&sync);
+        let highlights = adw::SwitchRow::builder()
+            .title("Sync Highlights With the Kobo")
+            .subtitle("For books in both, highlights made in one are copied to the other while the Kobo is connected, and changing or deleting one changes or deletes its copy")
+            .active(self.flag(super::foliate::HIGHLIGHT_SYNC_ON))
+            .sensitive(!self.flag(super::foliate::FOLIATE_OFF))
+            .build();
+        let weak = Rc::downgrade(self);
+        highlights.connect_active_notify(move |row| {
+            if let Some(this) = weak.upgrade() {
+                this.set_flag(super::foliate::HIGHLIGHT_SYNC_ON, row.is_active());
+                // Foliate's import syncs first.
+                this.start_foliate();
+            }
+        });
+        foliate
+            .bind_property("active", &highlights, "sensitive")
+            .sync_create()
+            .build();
+        group.add(&highlights);
         page.add(&group);
         page.add(&self.handwriting_group(&dialog));
 

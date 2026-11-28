@@ -78,6 +78,20 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Bring highlights into step between a Kobo and Foliate: for books in
+    /// both, highlights in one are copied to the other, and notes, colours
+    /// and deletions carry over. Shows what would change; nothing is written
+    /// without --yes.
+    SyncHighlights {
+        /// Kobo mount point (e.g. /run/media/$USER/KOBOeReader).
+        mount: PathBuf,
+        /// Foliate's data folder (found if not given).
+        #[arg(long)]
+        foliate: Option<PathBuf>,
+        /// Write the changes (after backing up the Kobo's database).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Send books to a Kobo (EPUBs converted to KEPUB). Shows what would be
     /// written; nothing is written without --yes.
     Send {
@@ -233,6 +247,11 @@ fn main() -> Result<()> {
             foliate,
             yes,
         } => sync_positions(&mount, foliate, yes, &library_path),
+        Command::SyncHighlights {
+            mount,
+            foliate,
+            yes,
+        } => sync_highlights(&mount, foliate, yes, &library_path),
         Command::Send {
             mount,
             search,
@@ -365,6 +384,53 @@ fn warn_if_untested(snapshot: &KoboSnapshot) {
 
 const ISSUES_URL: &str = "https://github.com/andrew-lawlor/word-hoard/issues";
 
+fn foliate_dirs_or(foliate: Option<PathBuf>) -> Vec<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    match foliate {
+        Some(dir) => vec![dir],
+        None => hoard_core::foliate::data_dirs(&home)
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect(),
+    }
+}
+
+fn sync_highlights(
+    mount: &Path,
+    foliate: Option<PathBuf>,
+    yes: bool,
+    library_path: &Path,
+) -> Result<()> {
+    let dirs = foliate_dirs_or(foliate);
+    if dirs.is_empty() {
+        println!("Foliate isn't installed here.");
+        return Ok(());
+    }
+    let lib = Library::open(library_path)?;
+    let backups = hoard_core::local_dir().join("backups/kobo");
+    for dir in dirs {
+        let s = lib.sync_highlights(mount, &backups, &dir, !yes)?;
+        if s.is_empty() {
+            println!("Highlights are in step.");
+            continue;
+        }
+        println!(
+            "{} to the Kobo, {} to Foliate, {} edited, {} deleted, in: {}",
+            s.to_kobo,
+            s.to_foliate,
+            s.edited,
+            s.deleted,
+            s.books.join("; ")
+        );
+        if !yes {
+            println!("Nothing was written. Run again with --yes to sync.");
+        } else if let Some(backup) = &s.backup {
+            println!("Kobo database backed up to {}", backup.display());
+        }
+    }
+    Ok(())
+}
+
 fn sync_positions(
     mount: &Path,
     foliate: Option<PathBuf>,
@@ -372,14 +438,7 @@ fn sync_positions(
     library_path: &Path,
 ) -> Result<()> {
     use hoard_core::store::positions::Reader;
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let dirs: Vec<PathBuf> = match foliate {
-        Some(dir) => vec![dir],
-        None => hoard_core::foliate::data_dirs(&home)
-            .into_iter()
-            .map(|(d, _)| d)
-            .collect(),
-    };
+    let dirs = foliate_dirs_or(foliate);
     if dirs.is_empty() {
         println!("Foliate isn't installed here.");
         return Ok(());
@@ -417,6 +476,51 @@ fn sync_positions(
 fn position(book: &Path, at: &str, other: Option<&Path>) -> Result<()> {
     use hoard_core::position::BookText;
     let text = BookText::open(book)?;
+    // A highlight: a range CFI, or a Kobo `chapter#span:offset-span:offset`.
+    let range = if at.starts_with("epubcfi(") && at.matches(',').count() == 2 {
+        text.range_from_cfi(at)
+    } else if let Some((chapter, points)) = at.split_once('#')
+        && let Some((a, b)) = points.split_once('-')
+    {
+        let point = |p: &str| {
+            let (span, offset) = p.split_once(':')?;
+            text.from_kobo_point(chapter, span, offset.parse().ok()?)
+        };
+        point(a).zip(point(b))
+    } else {
+        None
+    };
+    if let Some((start, end)) = range {
+        let show = |t: &BookText, label: &str| {
+            println!(
+                "{label}: chapter {} (spine), {}–{}",
+                start.spine, start.offset, end.offset
+            );
+            println!("  \"{}\"", t.text_between(start, end));
+            println!(
+                "  CFI:  {}",
+                t.range_to_cfi(start, end).unwrap_or_else(|| "-".into())
+            );
+            match (t.to_kobo_point(start, false), t.to_kobo_point(end, true)) {
+                (Some((a, ao)), Some((b, bo))) => println!(
+                    "  Kobo: {}#{a}:{ao}-{b}:{bo} ({:.3} into the chapter)",
+                    t.chapter_path(start.spine).unwrap_or("?"),
+                    t.chapter_fraction(start)
+                ),
+                _ => println!("  Kobo: - (no koboSpans)"),
+            }
+        };
+        show(&text, &book.display().to_string());
+        if let Some(other) = other {
+            let o = BookText::open(other)?;
+            println!(
+                "Same text: {}",
+                if text.same_text(&o) { "yes" } else { "NO" }
+            );
+            show(&o, &other.display().to_string());
+        }
+        return Ok(());
+    }
     let spot = if at.starts_with("epubcfi(") {
         text.from_cfi(at)
     } else {

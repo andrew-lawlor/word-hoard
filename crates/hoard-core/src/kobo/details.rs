@@ -199,8 +199,11 @@ pub(crate) mod tests {
              INSERT INTO volume_shortcovers VALUES ('file:///mnt/onboard/Books/H/Hammer.kepub.epub', 'ch1');
              CREATE TABLE ShelfContent (ShelfName TEXT, ContentId TEXT);
              INSERT INTO ShelfContent VALUES ('Vikings', 'file:///mnt/onboard/Books/H/Hammer.kepub.epub');
-             CREATE TABLE Bookmark (BookmarkID TEXT, VolumeID TEXT);
-             INSERT INTO Bookmark VALUES ('b1', 'file:///mnt/onboard/Books/H/Hammer.kepub.epub');
+             CREATE TABLE Bookmark ( BookmarkID TEXT NOT NULL, VolumeID TEXT NOT NULL, ContentID TEXT NOT NULL, StartContainerPath TEXT NOT NULL, StartContainerChildIndex INTEGER NOT NULL, StartOffset INTEGER NOT NULL, EndContainerPath TEXT NOT NULL, EndContainerChildIndex INTEGER NOT NULL, EndOffset INTEGER NOT NULL, Text TEXT, Annotation TEXT, ExtraAnnotationData BLOB, DateCreated TEXT, ChapterProgress REAL NOT NULL DEFAULT 0, Hidden BOOL NOT NULL DEFAULT 0, Version TEXT, DateModified TEXT, Creator TEXT, UUID TEXT, UserID TEXT, SyncTime TEXT, Published BIT default false, ContextString TEXT, Type TEXT, Color INTEGER DEFAULT 0, PRIMARY KEY (BookmarkID) );
+             INSERT INTO Bookmark (BookmarkID, VolumeID, ContentID, StartContainerPath, StartContainerChildIndex,
+                                   StartOffset, EndContainerPath, EndContainerChildIndex, EndOffset)
+             VALUES ('b1', 'file:///mnt/onboard/Books/H/Hammer.kepub.epub',
+                     'file:///mnt/onboard/Books/H/Hammer.kepub.epub!!ch1.xhtml', '', 0, 0, '', 0, 0);
              INSERT INTO content (ContentID, ContentType, Title, Attribution, SeriesNumberFloat)
              VALUES ('file:///mnt/onboard/Books/H/Hammer.kepub.epub', 6, 'The Hammer & the Cross', 'H. Harrison', 0),
                     ('store-book-uuid', 6, 'Store Book', 'Someone', 0);

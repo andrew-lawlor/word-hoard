@@ -7,8 +7,9 @@
 //! (CFI, colour, text, note, created and changed times). Bookmarks have no
 //! text, so, like the Kobo's dog-ears, they aren't imported.
 //!
-//! Foliate is found as a Flatpak, a system install, or a Snap. Its files are
-//! only read.
+//! Foliate is found as a Flatpak, a system install, or a Snap. Word Hoard
+//! writes its files only to keep the reading position and highlights in
+//! step with the Kobo ([`set_position`], [`change_annotations`]).
 
 use std::path::{Path, PathBuf};
 
@@ -174,9 +175,8 @@ fn annotation(a: &Value, volume_id: &str, identifier: &str) -> Option<KoboBookma
     let highlighted = a.get("text").and_then(text)?;
     let note = a.get("note").and_then(text);
     let created = time(a.get("created"));
-    let id = blake3::hash(format!("{identifier}\n{cfi}").as_bytes()).to_hex();
     Some(KoboBookmark {
-        bookmark_id: format!("{ID_PREFIX}{}", &id[..32]),
+        bookmark_id: annotation_id(identifier, cfi),
         volume_id: volume_id.to_owned(),
         content_id: volume_id.to_owned(),
         kind: if note.is_some() {
@@ -229,6 +229,127 @@ pub fn set_position(file: &Path, cfi: &str, fraction: f64) -> crate::Result<()> 
             "progress".into(),
             serde_json::json!([current as i64, total as i64]),
         );
+    }
+    let tmp = file.with_extension("json.word-hoard");
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec(&json).map_err(crate::kobo::epub::io_err)?,
+    )?;
+    std::fs::rename(&tmp, file)?;
+    Ok(())
+}
+
+/// Word Hoard's colour name as Foliate's ([`color`] the other way).
+fn foliate_color(name: &str) -> &str {
+    match name {
+        "pink" => "magenta",
+        "cyan" => "aqua",
+        "green" => "lime",
+        other => other,
+    }
+}
+
+/// A change to a book's highlights in Foliate (see [`change_annotations`]).
+#[derive(Debug, Clone)]
+pub enum AnnotationChange {
+    Add {
+        cfi: String,
+        text: String,
+        note: Option<String>,
+        /// Word Hoard's colour name.
+        color: String,
+        created: DateTime<Utc>,
+        modified: DateTime<Utc>,
+    },
+    Edit {
+        cfi: String,
+        note: Option<String>,
+        color: String,
+        modified: DateTime<Utc>,
+    },
+    Delete {
+        cfi: String,
+    },
+}
+
+/// The ID Word Hoard gives the Foliate highlight at `cfi` in the book with
+/// EPUB identifier `identifier` (as [`read_dir`] does).
+pub fn annotation_id(identifier: &str, cfi: &str) -> String {
+    let id = blake3::hash(format!("{identifier}\n{cfi}").as_bytes()).to_hex();
+    format!("{ID_PREFIX}{}", &id[..32])
+}
+
+/// Adds, edits and deletes highlights in Foliate's file for a book. Only
+/// `annotations` changes; the file is replaced whole, as
+/// [`set_position`] does.
+pub fn change_annotations(file: &Path, changes: &[AnnotationChange]) -> crate::Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut json: Value = serde_json::from_str(&std::fs::read_to_string(file)?)
+        .map_err(|e| crate::kobo::epub::io_err(format!("Foliate file: {e}")))?;
+    let obj = json
+        .as_object_mut()
+        .ok_or_else(|| crate::kobo::epub::io_err("Foliate file isn't an object"))?;
+    let list = obj
+        .entry("annotations")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !list.is_array() {
+        *list = Value::Array(Vec::new());
+    }
+    let list = list.as_array_mut().expect("an array");
+    let iso = |t: &DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let at = |list: &[Value], cfi: &str| {
+        list.iter()
+            .position(|a| a.get("value").and_then(Value::as_str) == Some(cfi))
+    };
+    for change in changes {
+        match change {
+            AnnotationChange::Add {
+                cfi,
+                text,
+                note,
+                color,
+                created,
+                modified,
+            } => {
+                if at(list, cfi).is_none() {
+                    list.push(serde_json::json!({
+                        "value": cfi,
+                        "color": foliate_color(color),
+                        "text": text,
+                        "note": note.clone().unwrap_or_default(),
+                        "created": iso(created),
+                        "modified": iso(modified),
+                    }));
+                }
+            }
+            AnnotationChange::Edit {
+                cfi,
+                note,
+                color,
+                modified,
+            } => {
+                if let Some(i) = at(list, cfi)
+                    && let Some(a) = list[i].as_object_mut()
+                {
+                    a.insert(
+                        "note".into(),
+                        Value::String(note.clone().unwrap_or_default()),
+                    );
+                    a.insert(
+                        "color".into(),
+                        Value::String(foliate_color(color).to_owned()),
+                    );
+                    a.insert("modified".into(), Value::String(iso(modified)));
+                }
+            }
+            AnnotationChange::Delete { cfi } => {
+                if let Some(i) = at(list, cfi) {
+                    list.remove(i);
+                }
+            }
+        }
     }
     let tmp = file.with_extension("json.word-hoard");
     std::fs::write(

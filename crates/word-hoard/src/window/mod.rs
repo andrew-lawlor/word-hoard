@@ -173,6 +173,8 @@ pub struct Window {
     /// A Kobo import found nothing new: said only once the reading position
     /// sync after it has finished, and not at all if a position moved.
     nothing_new_pending: Cell<bool>,
+    /// A highlight sync with the Kobo is running (one at a time).
+    highlights_syncing: Cell<bool>,
     /// The Preferences or Export dialog, while open. Toasts go there,
     /// because a dialog covers the window's own toasts.
     open_dialog: RefCell<Option<glib::WeakRef<adw::PreferencesDialog>>>,
@@ -473,6 +475,7 @@ impl Window {
             progress: Rc::default(),
             progress_wanted: Rc::default(),
             nothing_new_pending: Cell::new(false),
+            highlights_syncing: Cell::new(false),
             open_dialog: RefCell::default(),
             sidebar,
             sidebar_navs: RefCell::default(),
