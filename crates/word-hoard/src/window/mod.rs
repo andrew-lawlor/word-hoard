@@ -170,6 +170,9 @@ pub struct Window {
     /// Whether the progress toast should be showing: false once the job is
     /// done, or after the user closed it.
     progress_wanted: Rc<Cell<bool>>,
+    /// A Kobo import found nothing new: said only once the reading position
+    /// sync after it has finished, and not at all if a position moved.
+    nothing_new_pending: Cell<bool>,
     /// The Preferences or Export dialog, while open. Toasts go there,
     /// because a dialog covers the window's own toasts.
     open_dialog: RefCell<Option<glib::WeakRef<adw::PreferencesDialog>>>,
@@ -469,6 +472,7 @@ impl Window {
             last_toast: RefCell::default(),
             progress: Rc::default(),
             progress_wanted: Rc::default(),
+            nothing_new_pending: Cell::new(false),
             open_dialog: RefCell::default(),
             sidebar,
             sidebar_navs: RefCell::default(),

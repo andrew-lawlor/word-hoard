@@ -98,7 +98,11 @@ impl Window {
                     this.rebuild_sidebar();
                     this.reload();
                     this.refresh_on_device();
-                    this.import_toast(&stats);
+                    match import_summary(&stats) {
+                        // Wait for the position sync: it may have news.
+                        None if is_connected => this.nothing_new_pending.set(true),
+                        summary => this.import_toast(summary),
+                    }
                     this.warn_if_untested(&device, db_version);
                     this.auto_sync_obsidian();
                     this.transcribe_pending();
@@ -389,8 +393,16 @@ impl Window {
         }
     }
 
-    fn import_toast(self: &Rc<Self>, s: &ImportStats) {
-        let (title, target) = import_summary(s);
+    /// Says "Nothing new on your Kobo" if a connect import left that
+    /// waiting for the position sync, which had no news either.
+    pub(super) fn report_nothing_new(self: &Rc<Self>) {
+        if self.nothing_new_pending.take() {
+            self.import_toast(None);
+        }
+    }
+
+    fn import_toast(self: &Rc<Self>, summary: Option<(String, Option<(&'static str, View)>)>) {
+        let (title, target) = summary.unwrap_or_else(|| (NOTHING_NEW.to_owned(), None));
         let toast = adw::Toast::builder().title(title).timeout(6).build();
         if let Some((label, view)) = target {
             toast.set_button_label(Some(label));
@@ -421,8 +433,11 @@ fn compatibility_report_url(device: &DeviceInfo, db_version: i64) -> String {
 
 const ISSUES_URL: &str = "https://github.com/andrew-lawlor/word-hoard/issues";
 
-/// The import toast's text, and which view its button opens (if any).
-fn import_summary(s: &ImportStats) -> (String, Option<(&'static str, View)>) {
+const NOTHING_NEW: &str = "Nothing new on your Kobo";
+
+/// The import toast's text, and which view its button opens (if any);
+/// `None` when nothing is new.
+fn import_summary(s: &ImportStats) -> Option<(String, Option<(&'static str, View)>)> {
     let mut parts = Vec::new();
     if s.annotations_new > 0 {
         parts.push(plural(s.annotations_new, "new highlight", "new highlights"));
@@ -443,11 +458,10 @@ fn import_summary(s: &ImportStats) -> (String, Option<(&'static str, View)>) {
     if s.annotations_restored > 0 {
         parts.push(format!("{} back on Kobo", s.annotations_restored));
     }
-    let title = if parts.is_empty() {
-        "Nothing new on your Kobo".to_owned()
-    } else {
-        parts.join(" · ")
-    };
+    if parts.is_empty() {
+        return None;
+    }
+    let title = parts.join(" · ");
     // New highlights are the most useful thing to jump to; otherwise show
     // where the deleted ones went.
     let target = if s.annotations_new > 0 {
@@ -459,7 +473,7 @@ fn import_summary(s: &ImportStats) -> (String, Option<(&'static str, View)>) {
     } else {
         None
     };
-    (title, target)
+    Some((title, target))
 }
 
 const UDISKS: &str = "org.freedesktop.UDisks2";
@@ -636,7 +650,7 @@ impl Window {
             return;
         }
         let Some(db) = self.lib.borrow().path().map(std::path::Path::to_path_buf) else {
-            return;
+            return self.report_nothing_new();
         };
         let backups = hoard_core::local_dir().join("backups/kobo");
         let this = self.clone();
@@ -687,10 +701,10 @@ mod tests {
         };
         assert_eq!(
             import_summary(&s),
-            (
+            Some((
                 "2 deleted on Kobo".to_owned(),
                 Some(("Show", View::RemovedOnDevice))
-            )
+            ))
         );
 
         let s = ImportStats {
@@ -700,10 +714,10 @@ mod tests {
         };
         assert_eq!(
             import_summary(&s),
-            (
+            Some((
                 "1 deleted on Kobo, moved to Trash".to_owned(),
                 Some(("Show", View::Trash))
-            )
+            ))
         );
 
         let s = ImportStats {
@@ -714,15 +728,12 @@ mod tests {
         };
         assert_eq!(
             import_summary(&s),
-            (
+            Some((
                 "3 new highlights · 1 deleted on Kobo · 1 back on Kobo".to_owned(),
                 Some(("Review", View::Inbox))
-            )
+            ))
         );
 
-        assert_eq!(
-            import_summary(&ImportStats::default()),
-            ("Nothing new on your Kobo".to_owned(), None)
-        );
+        assert_eq!(import_summary(&ImportStats::default()), None);
     }
 }

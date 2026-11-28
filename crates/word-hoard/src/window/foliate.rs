@@ -115,13 +115,13 @@ impl Window {
             || self.sending.get()
             || self.importing.get()
         {
-            return;
+            return self.report_nothing_new();
         }
         let Some(mount) = self.kobo.borrow().as_ref().map(|k| k.root.clone()) else {
-            return;
+            return self.report_nothing_new();
         };
         let Some(db) = self.lib.borrow().path().map(std::path::Path::to_path_buf) else {
-            return;
+            return self.report_nothing_new();
         };
         let backups = hoard_core::local_dir().join("backups/kobo");
         let this = self.clone();
@@ -137,6 +137,8 @@ impl Window {
             .await;
             match result {
                 Ok(Ok(moves)) if !moves.is_empty() => {
+                    // The position is the news from this connection.
+                    this.nothing_new_pending.set(false);
                     use hoard_core::store::positions::Reader;
                     let message = match moves.as_slice() {
                         [m] => {
@@ -172,6 +174,7 @@ impl Window {
                 Ok(Err(err)) => this.error("Couldn’t Sync the Reading Position", err),
                 Err(_) => {}
             }
+            this.report_nothing_new();
         });
     }
 }
